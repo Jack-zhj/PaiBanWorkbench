@@ -15,14 +15,14 @@ import tempfile
 import time
 from pathlib import Path
 from typing import (Dict, List, Optional)
-from PyQt5.QtCore import (QEvent, QPoint, Qt, QTimer)
+from PyQt5.QtCore import (QEvent, QPoint, QSettings, Qt, QTimer)
 from PyQt5.QtGui import (QColor, QKeySequence, QTextCursor)
 from PyQt5.QtWidgets import (QAction, QActionGroup, QApplication, QButtonGroup, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu, QMenuBar, QMessageBox, QPushButton, QShortcut, QStatusBar, QTabWidget, QTextBrowser, QVBoxLayout, QWidget)
 from .. import __version__
 from ..fonts import FontResolver
 from ..importer import (FILE_FILTER, SUPPORTED_SUFFIXES, load_document)
 from ..modules import (DEFAULT_MODULE, available, get_module, switch as switch_module_global)
-from ..parser import parse_text, validate
+from ..parser import HINT_MODES, parse_text, validate
 from ..renderer import RenderResult, render
 from . import scaling, theme
 from .help import (analysis_html, empty_analysis_html, font_status_html, module_help_html, placeholder_for)
@@ -127,6 +127,27 @@ def reveal_in_folder(path) -> None:
         return
     open_in_system(target.parent)
 
+HINT_KEY = 'import/headingMode'
+HINT_MODE_LABELS = {'merge': '序数优先（推荐）', 'strict': '严格按原 Word 样式', 'off': '关闭样式映射'}
+
+
+def hint_mode() -> str:
+    '''读取持久化的「标题层级映射」策略，默认 merge。'''
+
+    try:
+        value = str(QSettings('GongwenStudio', 'PaiBanWorkbench').value(HINT_KEY, 'merge'))
+    except Exception:
+        return 'merge'
+    return value if value in HINT_MODES else 'merge'
+
+
+def set_hint_mode(value: str) -> None:
+    try:
+        QSettings('GongwenStudio', 'PaiBanWorkbench').setValue(HINT_KEY, value if value in HINT_MODES else 'merge')
+    except Exception:
+        pass
+
+
 class MainWindow(QMainWindow):
     APP_TITLE = f'排版工作台 v{__version__}'
     def __init__(self, output_dir: Optional[Path]=None, preview_dir: Optional[Path]=None):
@@ -152,11 +173,15 @@ class MainWindow(QMainWindow):
         self._layout_scales = []
         self._cards = []
         self._scale_actions = {}
+        self._heading_hints = {}
+        self._hint_mode = hint_mode()
+        self._hint_actions = {}
         self.setWindowTitle(self.APP_TITLE)
         scaling.set_scale(scaling.preferred_scale())
         self.setAcceptDrops(True)
         self._build_ui()
         self._setup_scale_menu()
+        self._setup_import_menu()
         self._apply_window_geometry(initial=True)
         self._connect_screen_signals()
         self._debounce = QTimer(self)
@@ -404,6 +429,44 @@ class MainWindow(QMainWindow):
         scaling.set_scale_mode(str(action.data()))
         self.apply_scale(scaling.preferred_scale())
 
+    def _setup_import_menu(self) -> None:
+        '''「导入 → 标题层级映射」：选择原 Word 标题样式与中文序数的优先关系，持久化。'''
+
+        import_menu = self.menuBar().addMenu('导入(&I)')
+        heading_menu = import_menu.addMenu('标题层级映射')
+        self._hint_group = QActionGroup(self)
+        self._hint_group.setExclusive(True)
+        for mode in HINT_MODES:
+            action = heading_menu.addAction(HINT_MODE_LABELS[mode])
+            action.setCheckable(True)
+            action.setData(mode)
+            self._hint_group.addAction(action)
+            self._hint_actions[mode] = action
+        self._hint_group.triggered.connect(self._on_hint_action)
+        self._sync_hint_menu()
+
+    def _sync_hint_menu(self) -> None:
+        mode = self._hint_mode if self._hint_mode in self._hint_actions else 'merge'
+        self._hint_actions[mode].setChecked(True)
+
+    def _on_hint_action(self, action) -> None:
+        self._hint_mode = str(action.data())
+        set_hint_mode(self._hint_mode)
+        self._invalidate_preview()
+        self.refresh_analysis()
+        self.status_label.setText(f'标题层级映射已切换为「{HINT_MODE_LABELS[self._hint_mode]}」，请重新生成效果预览')
+
+    def _hint_notes(self, text: str) -> List[str]:
+        '''返回当前映射策略与命中标题数的说明（显示在「检查结果」）。'''
+
+        if not self._heading_hints or self._hint_mode == 'off':
+            return []
+        lines = {line.strip() for line in text.splitlines()}
+        hit = sum(1 for key in self._heading_hints if key in lines)
+        if not hit:
+            return []
+        return [f'已按原 Word 标题样式识别 {hit} 个标题（策略：{HINT_MODE_LABELS[self._hint_mode]}），可在「导入 → 标题层级映射」切换。']
+
     def _connect_screen_signals(self) -> None:
         app = QApplication.instance()
         if app is None:
@@ -589,10 +652,10 @@ class MainWindow(QMainWindow):
             self._set_detect_state('idle', '等待输入', False)
             return
         self.primary_btn.setEnabled(True)
-        doc = parse_text(text, genre=module.key)
+        doc = parse_text(text, genre=module.key, heading_hints=self._heading_hints, hint_mode=self._hint_mode)
         auto_module = get_module(parse_text(text).genre)
         tips = validate(doc)
-        notes = []
+        notes = self._hint_notes(text)
         if auto_module.key != module.key:
             notes.append(f'已按所选模块「{module.short_label}」排版；工具自动识别为「{auto_module.short_label}」（文本内容或「文体：」声明与当前模块不同），可点下方提示或上方按钮切换。')
             self._set_detect_state('diff', f'内容更像「{auto_module.short_label}」· 点此切换', True)
@@ -617,29 +680,34 @@ class MainWindow(QMainWindow):
             if suffix in ('.doc', '.docx') or suffix not in ('.txt', '.md'):
                 import_dir = preview_cache_dir() / 'imported'
                 shutil.rmtree(import_dir, ignore_errors=True)
-                result = load_document(path, image_dir=import_dir)
+                result = load_document(path, image_dir=import_dir, use_styles=(self._hint_mode != 'off'))
                 text = result.text
                 warnings = list(result.warnings)
                 if result.image_count:
                     warnings.append(f'已从原文档提取 {result.image_count} 张图片，并以 [图片：路径] 指令保留在正文中。')
+                if result.heading_count and self._hint_mode != 'off':
+                    warnings.append(f'已按原 Word 标题样式识别 {result.heading_count} 个标题（策略：{HINT_MODE_LABELS[self._hint_mode]}），可在「导入 → 标题层级映射」切换。')
                 kind_note = {'docx': 'Word (.docx)', 'doc': 'Word 97-2003 (.doc)', 'txt': '文本'}.get(result.kind, '文档')
+                hints = result.heading_hints
             else:
                 text = read_text_file(path)
                 warnings = []
                 kind_note = '文本'
+                hints = {}
         except (OSError, ValueError, KeyError, ImportError) as exc:
             QMessageBox.warning(self, '无法读取', f'读取文件失败：\n{path}\n\n{exc}')
             return False
-        self.load_text(text, source=path, warnings=warnings)
+        self.load_text(text, source=path, warnings=warnings, heading_hints=hints)
         self.status_label.setText(f'已导入{kind_note}：{path.name}（可直接点击排版生成新 Word 文档）')
         return True
 
-    def load_text(self, text: str, source: Optional[Path]=None, warnings: Optional[List[str]]=None) -> None:
+    def load_text(self, text: str, source: Optional[Path]=None, warnings: Optional[List[str]]=None, heading_hints: Optional[Dict[str, str]]=None) -> None:
         self._debounce.stop()
         self._reset_preview()
         self.source_path = Path(source) if source else None
         self.output_manual = False
         self._warnings = list(warnings or [])
+        self._heading_hints = dict(heading_hints or {})
         self.result_label.setVisible(False)
         self.open_doc_btn.setEnabled(False)
         self.open_dir_btn.setEnabled(False)
@@ -686,6 +754,7 @@ class MainWindow(QMainWindow):
         self.source_path = None
         self.output_manual = False
         self._warnings = []
+        self._heading_hints = {}
         self.result_label.setVisible(False)
         self.open_doc_btn.setEnabled(False)
         self.open_dir_btn.setEnabled(False)
@@ -749,7 +818,7 @@ class MainWindow(QMainWindow):
             return
         module = get_module(self.active_key)
         try:
-            doc = parse_text(text, genre=module.key)
+            doc = parse_text(text, genre=module.key, heading_hints=self._heading_hints, hint_mode=self._hint_mode)
         except Exception as exc:
             QMessageBox.critical(self, '预览失败', f'解析内容时出现错误：\n{exc}')
             self.status_label.setText(f'预览失败：{exc}')

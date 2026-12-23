@@ -4,7 +4,9 @@
 识别为结构化块，再按当前文体模块（公文 / 汇报材料 / 标书）重新排版生成 docx。
 
 - .txt/.md：按 BOM 与 UTF-8 → GB18030 → Big5 → UTF-16 顺序回退，解决中文乱码；
-- .docx：直接解析 OOXML（保持正文与表格顺序、修订/超链接文本、可选提取图片）；
+- .docx：直接解析 OOXML（保持正文与表格顺序、修订/超链接文本、可选提取图片），
+  并读取 styles.xml 的标题样式 / w:outlineLvl / basedOn 继承链，生成 heading_hints
+  供 parser 把原 Word 大纲级别映射到公文层级；
 - .doc：纯标准库实现 CFB(OLE2) + FIB/CLX piece table 解析，支持 Word 97-2003
   的 UTF-16LE 与压缩单字节片断（中文 Windows 下按 GB18030 解码），无需安装 Office
   或第三方 COM 组件。
@@ -31,12 +33,19 @@ def _w(tag: str) -> str:
 
 @dataclass
 class ImportResult:
-    '''一次导入的结果：text 为归一化后的纯文本，warnings 为不影响导入的提示。'''
+    '''一次导入的结果：text 为归一化后的纯文本，warnings 为不影响导入的提示。
+
+    heading_hints 保存「原 Word 标题样式 → 公文层级」的映射（键为清洗后的行文本），
+    交给 parser.parse_text(heading_hints=...) 使用；不污染编辑器里的可见文本，
+    用户小改正文后提示仍能按文本命中，改写了标题文字则自动回退到序数判断。
+    '''
 
     text: str
     kind: str
     warnings: List[str] = field(default_factory=list)
     image_count: int = 0
+    heading_hints: Dict[str, str] = field(default_factory=dict)
+    heading_count: int = 0
 
 
 # --------------------------------------------------------------------------- #
@@ -162,7 +171,127 @@ def _docx_images(doc, elem, image_dir: Optional[Path], counter: List[int]) -> Li
     return saved
 
 
-def load_docx(path: Path, image_dir: Optional[Path]=None) -> ImportResult:
+# --- 原 Word 标题样式 → 公文层级 ------------------------------------------- #
+# 公文标准层次序数：一、 → （一） → 1. → （1）。Word 的「标题 1~4」依次映射到
+# h1~h4；更深的标题 5~9 封顶为 h4（渲染引擎只提供 chapter/h1..h4 五级样式）。
+OUTLINE_TO_KIND = ('h1', 'h2', 'h3', 'h4')
+_RE_STYLE_HEADING = re.compile(r'^(?:heading|标题|標題)\s*[-_ ]?([0-9１-９一二三四五六七八九])$', re.I)
+_RE_STYLE_TITLE = re.compile(r'^(?:title|标题|题名|文档标题|文件标题|标题文字|subtitle|副标题)$', re.I)
+_CN_DIGITS = {'一': 1, '二': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9}
+_FULL_WIDTH_DIGITS = str.maketrans('１２３４５６７８９０', '1234567890')
+
+
+def style_name_level(name: str) -> Optional[int]:
+    '''从样式名 / 样式 ID 解析 0 基的大纲级别（标题1 → 0，标题2 → 1 …）。'''
+
+    text = re.sub(r'\s+', '', name or '').translate(_FULL_WIDTH_DIGITS)
+    if not text:
+        return None
+    match = _RE_STYLE_HEADING.match(text)
+    if not match:
+        return None
+    raw = match.group(1)
+    number = _CN_DIGITS.get(raw)
+    if number is None and raw.isdigit():
+        number = int(raw)
+    if number is None or number < 1:
+        return None
+    return min(number - 1, 8)
+
+
+def _docx_style_levels(doc) -> Tuple[Dict[str, int], set]:
+    '''读 styles.xml：返回 (样式 ID → 大纲级别, 文档标题类样式 ID 集合)。
+
+    级别来源优先级：样式自带 w:outlineLvl > 样式名（Heading 2 / 标题 2）>
+    样式 ID > basedOn 继承链。中文 Word / WPS 常把样式 ID 写成 "1"/"a3"，
+    因此样式名是更可靠的判据。
+    '''
+
+    levels: Dict[str, int] = {}
+    title_ids: set = set()
+    based_on: Dict[str, str] = {}
+    styles_el = getattr(getattr(doc, 'styles', None), 'element', None)
+    if styles_el is None:
+        return levels, title_ids
+    for style in styles_el.findall(_w('style')):
+        if style.get(_w('type')) not in (None, 'paragraph'):
+            continue
+        sid = style.get(_w('styleId')) or ''
+        name_el = style.find(_w('name'))
+        name = name_el.get(_w('val')) if name_el is not None else ''
+        parent = style.find(_w('basedOn'))
+        if parent is not None and parent.get(_w('val')):
+            based_on[sid] = parent.get(_w('val'))
+        clean_name = re.sub(r'\s+', '', name or '')
+        if clean_name and _RE_STYLE_TITLE.match(clean_name) or (sid and _RE_STYLE_TITLE.match(sid)):
+            title_ids.add(sid)
+        ppr = style.find(_w('pPr'))
+        ol = ppr.find(_w('outlineLvl')) if ppr is not None else None
+        level = None
+        if ol is not None:
+            try:
+                value = int(ol.get(_w('val')))
+                if 0 <= value <= 8:
+                    level = value
+            except (TypeError, ValueError):
+                pass
+        if level is None:
+            level = style_name_level(name)
+        if level is None:
+            level = style_name_level(sid)
+        if level is not None:
+            levels[sid] = level
+    # basedOn 继承：父样式的大纲级别向下传递（限制深度避免样式表成环）
+    for sid in list(based_on):
+        if sid in levels:
+            continue
+        seen = set()
+        parent = based_on.get(sid)
+        while parent and parent not in seen:
+            seen.add(parent)
+            if parent in levels:
+                levels[sid] = levels[parent]
+                break
+            parent = based_on.get(parent)
+    return levels, title_ids
+
+
+def _paragraph_outline(p, levels: Dict[str, int], title_ids: set) -> Tuple[str, Optional[int]]:
+    '''返回 ('title', None) / ('level', 0 基级别) / ('', None)。'''
+
+    ppr = p.find(_w('pPr'))
+    if ppr is None:
+        return '', None
+    ol = ppr.find(_w('outlineLvl'))
+    if ol is not None:
+        try:
+            value = int(ol.get(_w('val')))
+            if 0 <= value <= 8:
+                return 'level', value
+            return '', None  # 9 = 正文文本
+        except (TypeError, ValueError):
+            pass
+    ps = ppr.find(_w('pStyle'))
+    if ps is None:
+        return '', None
+    sid = ps.get(_w('val')) or ''
+    if sid in title_ids:
+        return 'title', None
+    if sid in levels:
+        return 'level', levels[sid]
+    fallback = style_name_level(sid)
+    if fallback is not None:
+        return 'level', fallback
+    return '', None
+
+
+def outline_kind(level: int) -> str:
+    '''0 基大纲级别 → 公文层级 kind。'''
+
+    return OUTLINE_TO_KIND[min(max(level, 0), len(OUTLINE_TO_KIND) - 1)]
+
+
+def load_docx(path: Path, image_dir: Optional[Path]=None, use_styles: bool=True) -> ImportResult:
     from docx import Document
     from docx.oxml.ns import qn
     from docx.table import Table
@@ -172,14 +301,33 @@ def load_docx(path: Path, image_dir: Optional[Path]=None) -> ImportResult:
     lines: List[str] = []
     counter = [1]
     image_count = 0
+    heading_hints: Dict[str, str] = {}
+    heading_count = 0
+    try:
+        style_levels, title_styles = _docx_style_levels(doc)
+    except Exception:
+        style_levels, title_styles = {}, set()
     body = doc.element.body
     for child in body:
         if child.tag == qn('w:p'):
+            hint = ''
+            if use_styles:
+                hint_kind, hint_level = _paragraph_outline(child, style_levels, title_styles)
+                if hint_kind == 'title':
+                    hint = 'title'
+                elif hint_kind == 'level' and hint_level is not None:
+                    hint = outline_kind(hint_level)
             text = _iter_word_text(child)
+            hit = False
             for line in text.split('\n'):
                 cleaned = _clean_line(line)
                 if cleaned:
                     lines.append(cleaned)
+                    if hint:
+                        heading_hints[cleaned] = hint
+                        hit = True
+            if hit:
+                heading_count += 1
             images = _docx_images(doc, child, image_dir, counter)
             image_count += len(images)
             for image in images:
@@ -211,7 +359,7 @@ def load_docx(path: Path, image_dir: Optional[Path]=None) -> ImportResult:
     text = clean_text('\n'.join(lines))
     if not text:
         warnings.append('文档中未提取到可见文字（可能为扫描图片或纯图形文档）。')
-    return ImportResult(text=text, kind='docx', warnings=warnings, image_count=image_count)
+    return ImportResult(text=text, kind='docx', warnings=warnings, image_count=image_count, heading_hints=heading_hints, heading_count=heading_count)
 
 
 # --------------------------------------------------------------------------- #
@@ -480,6 +628,7 @@ def load_doc(path: Path) -> ImportResult:
     warnings: List[str] = []
     if not text:
         warnings.append('未从 .doc 中提取到正文（可能为纯图片或加密文档）。')
+    warnings.append('.doc 为二进制旧格式，不含可读的标题样式表，层级仍按正文序数（一、/（一）/1.）判断。')
     return ImportResult(text=text, kind='doc', warnings=warnings)
 
 
@@ -487,14 +636,15 @@ def load_doc(path: Path) -> ImportResult:
 # 统一入口
 # --------------------------------------------------------------------------- #
 
-def load_document(path, image_dir: Optional[Path]=None) -> ImportResult:
-    '''按扩展名导入文档；image_dir 用于存放从 .docx 提取的图片。'''
+def load_document(path, image_dir: Optional[Path]=None, use_styles: bool=True) -> ImportResult:
+    '''按扩展名导入文档；image_dir 用于存放从 .docx 提取的图片，
+    use_styles 控制是否读取原 Word 标题样式生成层级提示。'''
 
     path = Path(path)
     suffix = path.suffix.lower()
     data = path.read_bytes()
     if suffix == '.docx' or data.startswith(b'PK\x03\x04'):
-        return load_docx(path, image_dir=image_dir)
+        return load_docx(path, image_dir=image_dir, use_styles=use_styles)
     if suffix == '.doc' or data.startswith(_CFB_SIG):
         if data.startswith(_CFB_SIG):
             return load_doc(path)

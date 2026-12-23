@@ -25,6 +25,13 @@
 4. 「附件：」行进入附件说明；紧随其后的「2.xxx」式编号续行自动并入同一列表；
 5. 形如「（此件公开发布）」的独立行在未显式给「附注：」时自动识别为附注。
 
+导入 Word 时可传入 heading_hints（「行文本 → 层级」提示，由 importer 读取原文档
+标题样式 / w:outlineLvl 生成），用 hint_mode 控制与正文序数的关系：
+  merge（默认）：序数识别优先，样式只补齐「无序号但设了标题样式」的正文行；
+  strict        ：严格按原 Word 大纲级别，忽略中文序数；
+  off           ：完全忽略样式，退回纯序数判断。
+hint 值为 'title' 时，该行作为文档标题候选（不生成标题块）。编辑器文本无需任何标记。
+
 文体判定顺序：命令行 --type > 显式「文体：」> 各模块声明的键标记（按 detect_order：
 公文 > 汇报材料 > 标书）> 标题关键词（标书 > 汇报材料）> 默认公文。
 '''
@@ -98,10 +105,35 @@ def _looks_like_recipient(line: str) -> bool:
         return False
     return not line.endswith(_RECIPIENT_TAIL_BLACKLIST)
 
-def _looks_like_title(line: str) -> bool:
-    '''正文流首行是否可能是标题：不能是层级标题、主送机关或独立附注。'''
+HINT_MODES = ('merge', 'strict', 'off')
+LEVEL_ORDER = {'chapter': 0, 'h1': 1, 'h2': 2, 'h3': 3, 'h4': 4, 'body': 5}
 
-    return classify_line(line) == 'body' and not _looks_like_recipient(line) and not RE_NOTE.match(line)
+
+def resolve_heading_kind(line: str, hints: Optional[Dict[str, str]]=None, mode: str='merge') -> str:
+    '''把正文序数判断与导入的 Word 样式提示合并为最终层级 kind。'''
+
+    base = classify_line(line)
+    if not hints or mode not in HINT_MODES or mode == 'off':
+        return base
+    hint = hints.get(line)
+    if hint not in LEVEL_ORDER:
+        return base  # 'title' / 未知值不生成块
+    if mode == 'strict':
+        return hint
+    return base if base != 'body' else hint
+
+
+def _looks_like_title(line: str, hint: str='') -> bool:
+    '''正文流首行是否可能是标题：不能是主送机关或独立附注。
+
+    被原 Word 标记为「标题 / Title」样式时放宽序数限制。
+    '''
+
+    if _looks_like_recipient(line) or RE_NOTE.match(line):
+        return False
+    if hint == 'title':
+        return True
+    return classify_line(line) == 'body'
 
 def detect_genre(keys_present: Set[str], title: List[str]) -> str:
     '''无显式文体时的启发式判定：先看模块声明的键标记，再看标题关键词。'''
@@ -196,13 +228,16 @@ def _parse_image_directive(value: str) -> Tuple[str, Optional[float], str]:
             caption_parts.append(part)
     return path, width_mm, ' '.join(caption_parts)
 
-def parse_text(text: str, genre: Optional[str]=None) -> GongwenDoc:
+def parse_text(text: str, genre: Optional[str]=None, heading_hints: Optional[Dict[str, str]]=None, hint_mode: str='merge') -> GongwenDoc:
     '''把纯文本解析为 GongwenDoc。
 
     genre 为强制文体（命令行 --type 传入）；为 None 时按「文体：」键或启发式判定。
+    heading_hints / hint_mode 用于导入 Word 时按原标题样式映射公文层级（见模块说明）。
     不抛异常，无法识别的行一律按正文处理。
     '''
 
+    hints = heading_hints or {}
+    mode = hint_mode if hint_mode in HINT_MODES else 'merge'
     doc = GongwenDoc()
     metas = []
     flow = []
@@ -236,7 +271,8 @@ def parse_text(text: str, genre: Optional[str]=None) -> GongwenDoc:
     items = list(flow)
     implicit_title = []
     if not explicit_title:
-        if items and items[0][0] == 'text' and _looks_like_title(items[0][1]):
+        first_hint = hints.get(items[0][1], '') if (items and items[0][0] == 'text' and mode != 'off') else ''
+        if items and items[0][0] == 'text' and _looks_like_title(items[0][1], first_hint):
             implicit_title = [items[0][1]]
     keys_present = {key for key, value in metas if value}
     explicit_genre = None
@@ -321,7 +357,7 @@ def parse_text(text: str, genre: Optional[str]=None) -> GongwenDoc:
             doc.note = value
             index += 1
             continue
-        doc.blocks.append(Block(kind=classify_line(value), text=value))
+        doc.blocks.append(Block(kind=resolve_heading_kind(value, hints, mode), text=value))
         index += 1
     return doc
 

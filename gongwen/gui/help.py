@@ -92,7 +92,7 @@ def module_help_html(module: Module) -> str:
         parts.append(_section(f'「{module.short_label}」专有键值行', _kv_table(module_rows)))
     aliases_text = '；'.join((f'{m.short_label} = {' / '.join(m.aliases[:5])}{'…' if len(m.aliases) > 5 else ''}' for m in available()))
     parts.append(f'<div style="margin-top: 6px; font-size: 12px; color: #7A8595;">「文体：」可写：{_esc(aliases_text)}</div>')
-    directive_rows = [('[分页] / [换页]', '下一段另起一页，不产生空白页'), ('[目录] / [自动目录]', '插入自动目录域（打开文档时更新）'), ('[图片：路径|宽度mm|图注]', '居中插图；宽度默认 120mm，可附题注'), ('| 单元格 | 单元格 |', '连续行组成表格；分隔行冒号控对齐，短横线数控列宽比例'), ('一、 / （一） / 1. / （1）', '正文自动分级，字体字号随本模块版式'), ('第X章 / 第X部分', '章级标题（标书每章另起一页）')]
+    directive_rows = [('[分页] / [换页]', '下一段另起一页，不产生空白页'), ('[目录] / [自动目录]', '插入自动目录域（打开文档时更新）'), ('[图片：路径|宽度mm|图注]', '居中插图；宽度默认 120mm，可附题注'), ('| 单元格 | 单元格 |', '连续行组成表格；分隔行冒号控对齐，短横线数控列宽比例'), ('一、 / （一） / 1. / （1）', '正文自动分级，字体字号随本模块版式'), ('第X章 / 第X部分', '章级标题（标书每章另起一页）'), ('导入 .docx 的原标题样式', '标题 1~4 → 一级~四级；可在「导入 → 标题层级映射」切换策略')]
     parts.append(_section('正文指令与分级', _kv_table(directive_rows)))
     if module.syntax_notes:
         notes = ''.join((f'<div style="margin: 4px 0 4px 2px; font-size: 12px; color: #26313F;">• {_esc(note)}</div>' for note in module.syntax_notes))
@@ -101,7 +101,7 @@ def module_help_html(module: Module) -> str:
     return ''.join(parts)
 
 def empty_analysis_html(module: Module) -> str:
-    return f'<div style="margin-top: 34px; text-align: center; color: #8A94A3; font-size: 13px;"><div style="font-size: 14px; font-weight: 700; color: #4A5565;">当前模块：{_esc(module.label)}</div><div style="margin-top: 10px;">在左侧粘贴或输入文本，这里实时显示解析摘要与排版提示。</div><div style="margin-top: 6px;">也可以点「载入示例」，或把 .txt 文件直接拖进窗口。</div></div>'
+    return f'<div style="margin-top: 34px; text-align: center; color: #8A94A3; font-size: 13px;"><div style="font-size: 14px; font-weight: 700; color: #4A5565;">当前模块：{_esc(module.label)}</div><div style="margin-top: 10px;">在左侧粘贴或输入文本，这里实时显示解析摘要与排版提示。</div><div style="margin-top: 6px;">也可以点「载入示例」，或把 .doc / .docx / .txt 文件直接拖进窗口。</div></div>'
 
 def analysis_html(doc: GongwenDoc, module: Module, tips: Sequence[str], notes: Sequence[str]=(), warnings: Sequence[str]=()) -> str:
     '''「检查结果」页：顶部说明 + 解析摘要 + 排版提示 + 生成警告。'''
