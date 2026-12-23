@@ -3,6 +3,9 @@
 python packaging/entry.py                  # 正常启动界面（打包后的 .exe 即走这里）
 python packaging/entry.py 文档.docx        # 直接打开 doc / docx / txt 并重新排版
 python packaging/entry.py --self-test 报告.json   # 离屏自检（构建后验证打包产物）
+
+构建免安装版 exe（仓库根目录）：
+    python -m PyInstaller --noconfirm --clean packaging/build_exe.spec
 '''
 
 from __future__ import annotations
@@ -14,6 +17,8 @@ def _run_self_test(report_path: str) -> int:
 
     if sys.platform != 'win32':
         os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+    import faulthandler
+    faulthandler.enable()
     import json
     import tempfile
     import traceback

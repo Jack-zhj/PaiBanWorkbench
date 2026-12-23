@@ -8,6 +8,7 @@ from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QFont, QIcon
 from PyQt5.QtWidgets import QApplication
 from .. import __version__
+from . import scaling
 from .window import MainWindow
 _UI_FAMILIES = ['Microsoft YaHei UI', 'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI']
 
@@ -27,7 +28,7 @@ def _resource_path(*parts: str) -> Optional[Path]:
 def _apply_font(app: QApplication) -> None:
     font = QFont()
     font.setFamilies(_UI_FAMILIES)
-    font.setPointSize(10)
+    font.setPointSize(scaling.scaled_font_size(10))
     app.setFont(font)
 
 def _apply_icon_and_identity(app: QApplication) -> None:
@@ -56,6 +57,7 @@ def main(argv: Optional[List[str]]=None) -> int:
     app.setApplicationName('公文排版工具')
     app.setApplicationDisplayName(f'排版工作台 {__version__}')
     app.setStyle('Fusion')
+    scaling.set_scale(scaling.preferred_scale())
     _apply_font(app)
     _apply_icon_and_identity(app)
     window = MainWindow()

@@ -8,7 +8,7 @@ from PyQt5.QtCore import (QRectF, Qt, pyqtSignal)
 from PyQt5.QtGui import (QColor, QFont, QPainter)
 from PyQt5.QtWidgets import (QDialog, QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget)
 from ..modules import get_module
-from . import theme
+from . import scaling, theme
 from .preview import PreviewDocument, paint_page
 
 class PreviewCanvas(QWidget):
@@ -21,8 +21,19 @@ class PreviewCanvas(QWidget):
         super().__init__(parent)
         self._doc = None
         self._zoom = 1.0
+        self.margin = scaling.scaled(self.MARGIN)
+        self.gap = scaling.scaled(self.GAP)
+        self.label_h = scaling.scaled(self.LABEL_H)
         self._label_font = QFont()
-        self._label_font.setPixelSize(12)
+        self._label_font.setPixelSize(scaling.scaled_font_size(12, minimum=9))
+
+    def set_scale(self, scale: float) -> None:
+        self.margin = scaling.scaled(self.MARGIN, scale)
+        self.gap = scaling.scaled(self.GAP, scale)
+        self.label_h = scaling.scaled(self.LABEL_H, scale)
+        self._label_font.setPixelSize(scaling.scaled_font_size(12, scale, minimum=9))
+        self._sync_size()
+        self.update()
 
     def set_document(self, doc: Optional[PreviewDocument]) -> None:
         self._doc = doc
@@ -36,13 +47,14 @@ class PreviewCanvas(QWidget):
 
     def _sync_size(self) -> None:
         doc = self._doc
+        empty_w, empty_h = scaling.scaled(360), scaling.scaled(240)
         if doc is None or not doc.pages:
-            self.setFixedSize(360, 240)
+            self.setFixedSize(empty_w, empty_h)
             return
-        width = int(math.ceil(doc.page_width * self._zoom)) + 2 * self.MARGIN
+        width = int(math.ceil(doc.page_width * self._zoom)) + 2 * self.margin
         count = len(doc.pages)
-        height = 2 * self.MARGIN + int(math.ceil(count * doc.page_height * self._zoom)) + max(0, count - 1) * (self.LABEL_H + self.GAP) + count * self.LABEL_H
-        self.setFixedSize(max(360, width), max(240, height))
+        height = 2 * self.margin + int(math.ceil(count * doc.page_height * self._zoom)) + max(0, count - 1) * (self.label_h + self.gap) + count * self.label_h
+        self.setFixedSize(max(empty_w, width), max(empty_h, height))
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
@@ -56,8 +68,8 @@ class PreviewCanvas(QWidget):
         zoom = self._zoom
         page_w = doc.page_width * zoom
         page_h = doc.page_height * zoom
-        x = max(self.MARGIN, (self.width() - page_w) / 2.0)
-        y = float(self.MARGIN)
+        x = max(self.margin, (self.width() - page_w) / 2.0)
+        y = float(self.margin)
         total = len(doc.pages)
         for index, page in enumerate(doc.pages):
             painter.setPen(Qt.NoPen)
@@ -72,8 +84,8 @@ class PreviewCanvas(QWidget):
             painter.restore()
             painter.setFont(self._label_font)
             painter.setPen(QColor('#5B6676'))
-            painter.drawText(QRectF(x, y + page_h + 5, page_w, self.LABEL_H - 6), Qt.AlignCenter, f'第 {index + 1} 页 / 共 {total} 页')
-            y += page_h + self.LABEL_H + self.GAP
+            painter.drawText(QRectF(x, y + page_h + 5, page_w, self.label_h - 6), Qt.AlignCenter, f'第 {index + 1} 页 / 共 {total} 页')
+            y += page_h + self.label_h + self.gap
             continue
         painter.end()
 
@@ -105,7 +117,7 @@ class PreviewView(QScrollArea):
     def _fit_zoom(self) -> float:
         if self._doc is None:
             return 1.0
-        available = self.viewport().width() - 2 * PreviewCanvas.MARGIN - 6
+        available = self.viewport().width() - 2 * self._canvas.margin - 6
         if available < 240:
             return 0.65
         return max(0.3, min(1.3, available / self._doc.page_width))
@@ -157,19 +169,29 @@ class PreviewWindow(QDialog):
         self.setWindowTitle('效果预览')
         self.setModal(False)
         self.setWindowFlags(Qt.Window | Qt.WindowTitleHint | Qt.WindowSystemMenuHint | Qt.WindowMinMaxButtonsHint | Qt.WindowCloseButtonHint)
-        self.resize(1060, 900)
-        self.setMinimumSize(860, 640)
+        self._layout_scales = []
         self._build_ui()
+        self.apply_scale(scaling.current_scale())
+        avail_w, avail_h = scaling.available_size()
+        target_w = min(scaling.scaled(1060), max(self.minimumWidth(), int(avail_w * 0.86)))
+        target_h = min(scaling.scaled(900), max(self.minimumHeight(), int(avail_h * 0.86)))
+        self.resize(target_w, target_h)
+
+    def _reg_layout(self, layout, margins=None, spacing=None):
+        if margins is not None:
+            layout.setContentsMargins(*(scaling.scaled(v) for v in margins))
+        if spacing is not None:
+            layout.setSpacing(scaling.scaled(spacing))
+        self._layout_scales.append((layout, margins, spacing))
+        return layout
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(0)
+        self._reg_layout(root, (0, 0, 0, 0), 0)
         top = QFrame()
         top.setObjectName('PreviewTop')
         top_layout = QHBoxLayout(top)
-        top_layout.setContentsMargins(18, 11, 18, 11)
-        top_layout.setSpacing(10)
+        self._reg_layout(top_layout, (18, 11, 18, 11), 10)
         self.title_label = QLabel('效果预览')
         self.title_label.setObjectName('PreviewTitle')
         self.badge_label = QLabel('')
@@ -191,7 +213,7 @@ class PreviewWindow(QDialog):
         self.zoom_label = QLabel('100%')
         self.zoom_label.setObjectName('PreviewMeta')
         self.zoom_label.setAlignment(Qt.AlignCenter)
-        self.zoom_label.setFixedWidth(48)
+        self.zoom_label.setFixedWidth(scaling.scaled(48))
         self.zoom_in_btn = QPushButton('＋')
         self.zoom_in_btn.setObjectName('ZoomBtn')
         self.zoom_in_btn.setToolTip('放大（Ctrl + 滚轮）')
@@ -210,10 +232,9 @@ class PreviewWindow(QDialog):
         bottom = QFrame()
         bottom.setObjectName('PreviewBottom')
         bottom_layout = QHBoxLayout(bottom)
-        bottom_layout.setContentsMargins(18, 10, 18, 10)
-        bottom_layout.setSpacing(10)
+        self._reg_layout(bottom_layout, (18, 10, 18, 10), 10)
         info_col = QVBoxLayout()
-        info_col.setSpacing(2)
+        self._reg_layout(info_col, None, 2)
         self.path_label = QLabel('')
         self.path_label.setObjectName('PreviewPath')
         self.path_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
@@ -242,6 +263,22 @@ class PreviewWindow(QDialog):
 
     def _on_zoom_changed(self, zoom: float) -> None:
         self.zoom_label.setText(f'{int(round(zoom * 100))}%')
+
+    def apply_scale(self, scale: float=None) -> float:
+        value = scaling.set_scale(scale if scale is not None else scaling.preferred_scale())
+        self.setStyleSheet(theme.build_qss(self._module_key, value))
+        for layout, margins, spacing in self._layout_scales:
+            if margins is not None:
+                layout.setContentsMargins(*(scaling.scaled(v, value) for v in margins))
+            if spacing is not None:
+                layout.setSpacing(scaling.scaled(spacing, value))
+        self.zoom_label.setFixedWidth(scaling.scaled(48, value))
+        self.view._canvas.set_scale(value)
+        if self.view._mode == 'fit':
+            self.view.fit_to_width()
+        avail_w, avail_h = scaling.available_size()
+        self.setMinimumSize(min(scaling.scaled(860, value), avail_w), min(scaling.scaled(640, value), avail_h))
+        return value
 
     def set_module(self, key: str) -> None:
         self._module_key = key

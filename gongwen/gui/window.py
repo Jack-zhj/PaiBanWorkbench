@@ -15,16 +15,16 @@ import tempfile
 import time
 from pathlib import Path
 from typing import (Dict, List, Optional)
-from PyQt5.QtCore import (QPoint, Qt, QTimer)
+from PyQt5.QtCore import (QEvent, QPoint, Qt, QTimer)
 from PyQt5.QtGui import (QColor, QKeySequence, QTextCursor)
-from PyQt5.QtWidgets import (QButtonGroup, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QPushButton, QShortcut, QStatusBar, QTabWidget, QTextBrowser, QVBoxLayout, QWidget)
+from PyQt5.QtWidgets import (QAction, QActionGroup, QApplication, QButtonGroup, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu, QMenuBar, QMessageBox, QPushButton, QShortcut, QStatusBar, QTabWidget, QTextBrowser, QVBoxLayout, QWidget)
 from .. import __version__
 from ..fonts import FontResolver
 from ..importer import (FILE_FILTER, SUPPORTED_SUFFIXES, load_document)
 from ..modules import (DEFAULT_MODULE, available, get_module, switch as switch_module_global)
 from ..parser import parse_text, validate
 from ..renderer import RenderResult, render
-from . import theme
+from . import scaling, theme
 from .help import (analysis_html, empty_analysis_html, font_status_html, module_help_html, placeholder_for)
 from .widgets import (Card, CodeEditor, ModuleButton)
 
@@ -149,11 +149,16 @@ class MainWindow(QMainWindow):
         self._auto_key = DEFAULT_MODULE
         self._last_doc = None
         self._last_tips = []
+        self._layout_scales = []
+        self._cards = []
+        self._scale_actions = {}
         self.setWindowTitle(self.APP_TITLE)
-        self.setMinimumSize(1080, 700)
-        self.resize(1260, 830)
+        scaling.set_scale(scaling.preferred_scale())
         self.setAcceptDrops(True)
         self._build_ui()
+        self._setup_scale_menu()
+        self._apply_window_geometry(initial=True)
+        self._connect_screen_signals()
         self._debounce = QTimer(self)
         self._debounce.setSingleShot(True)
         self._debounce.setInterval(220)
@@ -168,22 +173,30 @@ class MainWindow(QMainWindow):
         view.setFrameShape(QFrame.NoFrame)
         return view
 
+    def _reg_layout(self, layout, margins=None, spacing=None):
+        '''登记布局的基准边距/间距，便于分辨率变化时统一重算。'''
+
+        if margins is not None:
+            layout.setContentsMargins(*(scaling.scaled(v) for v in margins))
+        if spacing is not None:
+            layout.setSpacing(scaling.scaled(spacing))
+        self._layout_scales.append((layout, margins, spacing))
+        return layout
+
     def _build_ui(self) -> None:
         root = QWidget()
         root.setObjectName('Root')
         self.setCentralWidget(root)
         outer = QVBoxLayout(root)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(0)
+        self._reg_layout(outer, (0, 0, 0, 0), 0)
         top = QFrame()
         top.setObjectName('TopBar')
         top_layout = QHBoxLayout(top)
-        top_layout.setContentsMargins(20, 12, 20, 12)
-        top_layout.setSpacing(14)
+        self._reg_layout(top_layout, (20, 12, 20, 12), 14)
         brand = QVBoxLayout()
-        brand.setSpacing(2)
+        self._reg_layout(brand, None, 2)
         title_row = QHBoxLayout()
-        title_row.setSpacing(8)
+        self._reg_layout(title_row, None, 8)
         title = QLabel('排版工作台')
         title.setObjectName('AppTitle')
         version = QLabel(f'v{__version__}')
@@ -198,7 +211,7 @@ class MainWindow(QMainWindow):
         top_layout.addLayout(brand)
         top_layout.addStretch(1)
         switch_box = QHBoxLayout()
-        switch_box.setSpacing(10)
+        self._reg_layout(switch_box, None, 10)
         self.module_group = QButtonGroup(self)
         self.module_group.setExclusive(True)
         self.module_buttons = {}
@@ -212,8 +225,7 @@ class MainWindow(QMainWindow):
         outer.addWidget(top)
         desc_row = QWidget()
         desc_layout = QHBoxLayout(desc_row)
-        desc_layout.setContentsMargins(18, 10, 18, 0)
-        desc_layout.setSpacing(8)
+        self._reg_layout(desc_layout, (18, 10, 18, 0), 8)
         self.desc_label = QLabel('')
         self.desc_label.setObjectName('TopDesc')
         desc_layout.addWidget(self.desc_label)
@@ -221,10 +233,10 @@ class MainWindow(QMainWindow):
         outer.addWidget(desc_row)
         content = QWidget()
         content_layout = QHBoxLayout(content)
-        content_layout.setContentsMargins(16, 10, 16, 12)
-        content_layout.setSpacing(12)
+        self._reg_layout(content_layout, (16, 10, 16, 12), 12)
         outer.addWidget(content, 1)
         left_card = Card()
+        self._cards.append(left_card)
         header_row = left_card.add_header('输入内容', '键值行 + 正文流，空行忽略')
         self.open_btn = QPushButton('打开文本…')
         self.open_btn.setObjectName('SmallBtn')
@@ -241,7 +253,7 @@ class MainWindow(QMainWindow):
         self.editor = CodeEditor()
         left_card.body.addWidget(self.editor, 1)
         meta_row = QHBoxLayout()
-        meta_row.setSpacing(8)
+        self._reg_layout(meta_row, None, 8)
         self.meta_left = QLabel('0 行 · 0 字')
         self.meta_left.setObjectName('Hint')
         self.detect_btn = QPushButton('等待输入')
@@ -258,18 +270,19 @@ class MainWindow(QMainWindow):
         left_card.body.addLayout(meta_row)
         content_layout.addWidget(left_card, 1)
         right_col = QWidget()
-        right_col.setFixedWidth(440)
+        right_col.setFixedWidth(scaling.scaled(440))
+        self._right_col = right_col
         right_layout = QVBoxLayout(right_col)
-        right_layout.setContentsMargins(0, 0, 0, 0)
-        right_layout.setSpacing(12)
+        self._reg_layout(right_layout, (0, 0, 0, 0), 12)
         out_card = Card()
+        self._cards.append(out_card)
         out_card.add_header('排版与导出', '先预览效果，确认后再保存')
         flow_hint = QLabel('① 生成效果预览 → ② 在预览窗口确认 → ③ 保存 / 导出到目标位置')
         flow_hint.setObjectName('Hint')
         flow_hint.setWordWrap(True)
         out_card.body.addWidget(flow_hint)
         path_row = QHBoxLayout()
-        path_row.setSpacing(6)
+        self._reg_layout(path_row, None, 6)
         dest_label = QLabel('保存到')
         dest_label.setObjectName('Hint')
         self.output_edit = QLineEdit()
@@ -291,7 +304,7 @@ class MainWindow(QMainWindow):
         self.primary_btn.clicked.connect(self.preview)
         out_card.body.addWidget(self.primary_btn)
         preview_links = QHBoxLayout()
-        preview_links.setSpacing(6)
+        self._reg_layout(preview_links, None, 6)
         self.view_preview_btn = QPushButton('查看预览窗口')
         self.view_preview_btn.setObjectName('LinkBtn')
         self.view_preview_btn.setEnabled(False)
@@ -317,7 +330,7 @@ class MainWindow(QMainWindow):
         self.result_label.setVisible(False)
         out_card.body.addWidget(self.result_label)
         action_row = QHBoxLayout()
-        action_row.setSpacing(6)
+        self._reg_layout(action_row, None, 6)
         self.open_doc_btn = QPushButton('打开已保存文档')
         self.open_doc_btn.setObjectName('LinkBtn')
         self.open_doc_btn.setEnabled(False)
@@ -332,6 +345,7 @@ class MainWindow(QMainWindow):
         out_card.body.addLayout(action_row)
         right_layout.addWidget(out_card)
         info_card = Card()
+        self._cards.append(info_card)
         info_header = info_card.add_header('解析与说明')
         self.font_refresh_btn = QPushButton('重新检测字体')
         self.font_refresh_btn.setObjectName('GhostBtn')
@@ -357,6 +371,119 @@ class MainWindow(QMainWindow):
         bar.addPermanentWidget(self.status_module)
         self._submit_shortcut = QShortcut(QKeySequence('Ctrl+Return'), self)
         self._submit_shortcut.activated.connect(self.preview)
+
+    def _setup_scale_menu(self) -> None:
+        '''右上角「视图 → 界面缩放」：默认自动，可手动覆盖并持久化。'''
+
+        view_menu = self.menuBar().addMenu('视图(&V)')
+        scale_menu = view_menu.addMenu('界面缩放')
+        self._scale_group = QActionGroup(self)
+        self._scale_group.setExclusive(True)
+        auto_action = scale_menu.addAction('自动（按屏幕分辨率）')
+        auto_action.setCheckable(True)
+        auto_action.setData(scaling.AUTO)
+        self._scale_group.addAction(auto_action)
+        self._scale_actions[scaling.AUTO] = auto_action
+        for value in scaling.MANUAL_OPTIONS:
+            key = f'{value:.2f}'
+            action = scale_menu.addAction(f'{int(round(value * 100))}%')
+            action.setCheckable(True)
+            action.setData(key)
+            self._scale_group.addAction(action)
+            self._scale_actions[key] = action
+        self._scale_group.triggered.connect(self._on_scale_action)
+        self._sync_scale_menu()
+
+    def _sync_scale_menu(self) -> None:
+        mode = scaling.scale_mode()
+        if mode not in self._scale_actions:
+            mode = scaling.AUTO
+        self._scale_actions[mode].setChecked(True)
+
+    def _on_scale_action(self, action) -> None:
+        scaling.set_scale_mode(str(action.data()))
+        self.apply_scale(scaling.preferred_scale())
+
+    def _connect_screen_signals(self) -> None:
+        app = QApplication.instance()
+        if app is None:
+            return
+        screen = app.primaryScreen()
+        if screen is None:
+            return
+        for signal_name in ('geometryChanged', 'availableGeometryChanged', 'logicalDotsPerInchChanged'):
+            signal = getattr(screen, signal_name, None)
+            if signal is not None:
+                try:
+                    signal.connect(self._on_screen_changed)
+                except Exception:
+                    pass
+        screen_added = getattr(app, 'screenAdded', None)
+        if screen_added is not None:
+            try:
+                screen_added.connect(self._on_screen_changed)
+            except Exception:
+                pass
+
+    def _on_screen_changed(self, *_args) -> None:
+        if scaling.scale_mode() == scaling.AUTO:
+            self.apply_scale(scaling.auto_scale())
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        dpi_change = getattr(QEvent, 'DevicePixelRatioChange', -1)
+        screen_change = getattr(QEvent, 'ScreenChange', -1)
+        if event.type() in (dpi_change, screen_change) and scaling.scale_mode() == scaling.AUTO:
+            self.apply_scale(scaling.auto_scale())
+
+    def _apply_window_geometry(self, initial: bool=False) -> None:
+        avail_w, avail_h = scaling.available_size()
+        min_w = min(scaling.scaled(1080), max(320, avail_w - 24))
+        min_h = min(scaling.scaled(700), max(240, avail_h - 40))
+        self.setMinimumSize(min_w, min_h)
+        if initial:
+            target_w = min(scaling.scaled(1260), max(min_w, int(avail_w * 0.92)))
+            target_h = min(scaling.scaled(830), max(min_h, int(avail_h * 0.90)))
+            self.resize(target_w, target_h)
+        elif self.width() > avail_w or self.height() > avail_h:
+            self.resize(min(self.width(), max(min_w, avail_w - 12)), min(self.height(), max(min_h, avail_h - 36)))
+
+    def _apply_scale_values(self, value: float) -> None:
+        self.setStyleSheet(theme.build_qss(self.active_key, value))
+        for layout, margins, spacing in self._layout_scales:
+            if margins is not None:
+                layout.setContentsMargins(*(scaling.scaled(v, value) for v in margins))
+            if spacing is not None:
+                layout.setSpacing(scaling.scaled(spacing, value))
+        self._right_col.setFixedWidth(scaling.scaled(440, value))
+        for button in self.module_buttons.values():
+            button.set_scale(value)
+        self.editor.set_scale(value)
+        for card in self._cards:
+            card.set_scale(value)
+        self._apply_window_geometry(initial=False)
+        preview = getattr(self, 'preview_window', None)
+        if preview is not None:
+            preview.apply_scale(value)
+
+    def apply_scale(self, scale: float=None) -> float:
+        '''按目标系数刷新全局字体、QSS、布局边距与全部固定控件尺寸；屏幕放不下时自动收敛。'''
+
+        value = scaling.set_scale(scale if scale is not None else scaling.preferred_scale())
+        for _ in range(2):
+            self._apply_scale_values(value)
+            self.layout().activate()
+            hint = self.minimumSizeHint()
+            avail_w, avail_h = scaling.available_size()
+            if hint.width() <= avail_w and hint.height() <= avail_h:
+                break
+            shrink = min(avail_w / max(1, hint.width()), avail_h / max(1, hint.height())) * 0.97
+            fitted = round(max(scaling.MIN_SCALE, value * shrink), 2)
+            if fitted >= value - 0.001:
+                break
+            value = scaling.set_scale(fitted)
+        self._sync_scale_menu()
+        return value
 
     def switch_module(self, key: str, *, announce: bool=True) -> None:
         '''切换当前模块：按钮选中态、主题主色、占位示例、模块说明、默认输出名一起换。'''

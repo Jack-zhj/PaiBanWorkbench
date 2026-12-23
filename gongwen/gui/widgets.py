@@ -6,6 +6,7 @@ from PyQt5.QtCore import (QRect, QSize, Qt)
 from PyQt5.QtGui import (QColor, QFont, QFontMetrics, QPainter, QTextFormat)
 from PyQt5.QtWidgets import (QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QTextEdit, QVBoxLayout, QWidget)
 from ..base import Module
+from . import scaling
 _EDITOR_FAMILIES = ['Microsoft YaHei UI', 'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'SimSun']
 
 class _LineNumberArea(QWidget):
@@ -31,7 +32,7 @@ class CodeEditor(QPlainTextEdit):
         self.setLineWrapMode(QPlainTextEdit.WidgetWidth)
         font = QFont()
         font.setFamilies(_EDITOR_FAMILIES)
-        font.setPointSize(11)
+        font.setPointSize(scaling.scaled_font_size(11))
         self.setFont(font)
         self.setTabStopDistance(QFontMetrics(font).horizontalAdvance(' ') * 2)
         self.setAcceptDrops(False)
@@ -46,6 +47,17 @@ class CodeEditor(QPlainTextEdit):
         self._update_line_number_area_width(0)
         self._highlight_current_line()
 
+    def set_scale(self, scale: float=None) -> None:
+        '''按新缩放系数刷新编辑器字号、制表宽与行号槽。'''
+
+        font = QFont(self.font())
+        font.setPointSize(scaling.scaled_font_size(11, scale))
+        self.setFont(font)
+        self.setTabStopDistance(QFontMetrics(font).horizontalAdvance(' ') * 2)
+        self._update_line_number_area_width(0)
+        self._line_numbers.update()
+        self._highlight_current_line()
+
     def set_highlight_color(self, color: QColor) -> None:
         '''当前行底色随模块主色浅底变化。'''
 
@@ -54,7 +66,7 @@ class CodeEditor(QPlainTextEdit):
 
     def line_number_area_width(self) -> int:
         digits = len(str(max(1, self.blockCount())))
-        return 26 + self.fontMetrics().horizontalAdvance('9') * digits
+        return scaling.scaled(26) + self.fontMetrics().horizontalAdvance('9') * digits
 
     def _update_line_number_area_width(self, _count: int) -> None:
         self.setViewportMargins(self.line_number_area_width(), 0, 0, 0)
@@ -86,7 +98,7 @@ class CodeEditor(QPlainTextEdit):
         height = self.fontMetrics().height()
         while block.isValid() and top <= event.rect().bottom():
             if block.isVisible() and bottom >= event.rect().top():
-                painter.drawText(0, int(top), self._line_numbers.width() - 12, height, Qt.AlignRight | Qt.AlignVCenter, str(block_number + 1))
+                painter.drawText(0, int(top), self._line_numbers.width() - scaling.scaled(12), height, Qt.AlignRight | Qt.AlignVCenter, str(block_number + 1))
             block = block.next()
             top = bottom
             bottom = top + self.blockBoundingRect(block).height()
@@ -113,29 +125,39 @@ class ModuleButton(QPushButton):
         self.setObjectName('ModuleBtn')
         self.setCheckable(True)
         self.setCursor(Qt.PointingHandCursor)
-        self.setMinimumWidth(172)
-        self.setFixedHeight(58)
+        self.setMinimumWidth(scaling.scaled(172))
+        self.setFixedHeight(scaling.scaled(58))
         self.setToolTip(module.label)
         self.module_key = module.key
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 7, 16, 7)
-        layout.setSpacing(1)
+        self._layout = QVBoxLayout(self)
+        self._layout.setContentsMargins(scaling.scaled(16), scaling.scaled(7), scaling.scaled(16), scaling.scaled(7))
+        self._layout.setSpacing(1)
         self.name_label = QLabel(module.short_label, self)
         self.caption_label = QLabel(module.caption, self)
         for label in self.name_label, self.caption_label:
             label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-        layout.addWidget(self.name_label)
-        layout.addWidget(self.caption_label)
+        self._layout.addWidget(self.name_label)
+        self._layout.addWidget(self.caption_label)
         self.toggled.connect(self._sync_colors)
         self._sync_colors(False)
 
+    def set_scale(self, scale: float=None) -> None:
+        '''按新缩放系数调整模块按钮宽高、内边距与文字大小。'''
+
+        self.setMinimumWidth(scaling.scaled(172, scale))
+        self.setFixedHeight(scaling.scaled(58, scale))
+        self._layout.setContentsMargins(scaling.scaled(16, scale), scaling.scaled(7, scale), scaling.scaled(16, scale), scaling.scaled(7, scale))
+        self._sync_colors(self.isChecked())
+
     def _sync_colors(self, checked: bool) -> None:
+        name_size = scaling.scaled_font_size(14)
+        caption_size = scaling.scaled_font_size(11)
         if checked:
-            self.name_label.setStyleSheet('color: #FFFFFF; font-size: 14px; font-weight: 700; background: transparent;')
-            self.caption_label.setStyleSheet('color: rgba(255, 255, 255, 0.86); font-size: 11px; background: transparent;')
+            self.name_label.setStyleSheet(f'color: #FFFFFF; font-size: {name_size}px; font-weight: 700; background: transparent;')
+            self.caption_label.setStyleSheet(f'color: rgba(255, 255, 255, 0.86); font-size: {caption_size}px; background: transparent;')
             return
-        self.name_label.setStyleSheet('color: #1F2A37; font-size: 14px; font-weight: 600; background: transparent;')
-        self.caption_label.setStyleSheet('color: #7A8595; font-size: 11px; background: transparent;')
+        self.name_label.setStyleSheet(f'color: #1F2A37; font-size: {name_size}px; font-weight: 600; background: transparent;')
+        self.caption_label.setStyleSheet(f'color: #7A8595; font-size: {caption_size}px; background: transparent;')
 
 
 class Card(QFrame):
@@ -145,12 +167,19 @@ class Card(QFrame):
         super().__init__(parent)
         self.setObjectName('Card')
         self.body = QVBoxLayout(self)
-        self.body.setContentsMargins(16, 14, 16, 14)
-        self.body.setSpacing(10)
+        self.body.setContentsMargins(scaling.scaled(16), scaling.scaled(14), scaling.scaled(16), scaling.scaled(14))
+        self.body.setSpacing(scaling.scaled(10))
+        self._header_rows = []
+
+    def set_scale(self, scale: float=None) -> None:
+        self.body.setContentsMargins(scaling.scaled(16, scale), scaling.scaled(14, scale), scaling.scaled(16, scale), scaling.scaled(14, scale))
+        self.body.setSpacing(scaling.scaled(10, scale))
+        for row in self._header_rows:
+            row.setSpacing(scaling.scaled(8, scale))
 
     def add_header(self, title: str, hint: str='') -> QHBoxLayout:
         row = QHBoxLayout()
-        row.setSpacing(8)
+        row.setSpacing(scaling.scaled(8))
         title_label = QLabel(title)
         title_label.setObjectName('CardTitle')
         row.addWidget(title_label)
@@ -160,6 +189,7 @@ class Card(QFrame):
             row.addWidget(hint_label)
         row.addStretch(1)
         self.body.addLayout(row)
+        self._header_rows.append(row)
         return row
 
 

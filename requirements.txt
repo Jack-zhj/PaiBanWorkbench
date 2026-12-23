@@ -1,2 +1,7 @@
-PyQt5>=5.15
+# PyQt5 5.15.12 在 Windows + Python 3.13 下创建 QApplication 会崩溃，固定使用 5.15.11
+PyQt5==5.15.11
 python-docx>=1.0
+lxml>=5.0
+
+# 仅打包免安装版 exe 时需要
+pyinstaller>=6.10
