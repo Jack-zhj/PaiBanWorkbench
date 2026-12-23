@@ -1,7 +1,7 @@
 '''PyInstaller 入口：打包后双击直接进入图形界面，不依赖本机 Python 环境。
 
 python packaging/entry.py                  # 正常启动界面（打包后的 .exe 即走这里）
-python packaging/entry.py 文件.txt         # 直接打开某个文本
+python packaging/entry.py 文档.docx        # 直接打开 doc / docx / txt 并重新排版
 python packaging/entry.py --self-test 报告.json   # 离屏自检（构建后验证打包产物）
 '''
 

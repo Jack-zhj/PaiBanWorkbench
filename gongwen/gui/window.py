@@ -20,6 +20,7 @@ from PyQt5.QtGui import (QColor, QKeySequence, QTextCursor)
 from PyQt5.QtWidgets import (QButtonGroup, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QPushButton, QShortcut, QStatusBar, QTabWidget, QTextBrowser, QVBoxLayout, QWidget)
 from .. import __version__
 from ..fonts import FontResolver
+from ..importer import (FILE_FILTER, SUPPORTED_SUFFIXES, load_document)
 from ..modules import (DEFAULT_MODULE, available, get_module, switch as switch_module_global)
 from ..parser import parse_text, validate
 from ..renderer import RenderResult, render
@@ -92,16 +93,11 @@ def preview_cache_dir() -> Path:
     return Path(tempfile.gettempdir()) / 'GongwenStudio' / 'preview'
 
 def read_text_file(path) -> str:
-    '''读文本文件：UTF-8（含 BOM）→ GB18030（记事本 ANSI）→ 容错解码。'''
+    '''读文本文件：按 BOM 与 UTF-8 → GB18030 → Big5 → UTF-16 顺序回退，避免中文乱码。'''
 
-    data = Path(path).read_bytes()
-    for encoding in ('utf-8-sig', 'utf-8', 'gb18030'):
-        try:
-            pass
-        except UnicodeDecodeError:
-            continue
-        return data.decode(encoding)
-    return data.decode('utf-8', errors='replace')
+    from ..importer import decode_text_bytes
+    text, _warnings = decode_text_bytes(Path(path).read_bytes())
+    return text
 
 def display_path(path) -> str:
     '''界面里显示的路径：位于当前目录下时显示相对路径（如 output\\通知_排版.docx），否则原样返回。'''
@@ -480,7 +476,7 @@ class MainWindow(QMainWindow):
 
     def choose_text_file(self) -> None:
         start_dir = self.source_path.parent if self.source_path else examples_dir()
-        path, _ = QFileDialog.getOpenFileName(self, '打开文本文件', str(start_dir), '文本文件 (*.txt *.md);;所有文件 (*)')
+        path, _ = QFileDialog.getOpenFileName(self, '打开文档（支持 doc / docx / txt）', str(start_dir), FILE_FILTER)
         if path:
             self.open_text_file(Path(path))
 
@@ -490,20 +486,33 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, '找不到文件', f'文件不存在：\n{path}')
             return False
         try:
-            text = read_text_file(path)
-        except OSError as exc:
+            suffix = path.suffix.lower()
+            if suffix in ('.doc', '.docx') or suffix not in ('.txt', '.md'):
+                import_dir = preview_cache_dir() / 'imported'
+                shutil.rmtree(import_dir, ignore_errors=True)
+                result = load_document(path, image_dir=import_dir)
+                text = result.text
+                warnings = list(result.warnings)
+                if result.image_count:
+                    warnings.append(f'已从原文档提取 {result.image_count} 张图片，并以 [图片：路径] 指令保留在正文中。')
+                kind_note = {'docx': 'Word (.docx)', 'doc': 'Word 97-2003 (.doc)', 'txt': '文本'}.get(result.kind, '文档')
+            else:
+                text = read_text_file(path)
+                warnings = []
+                kind_note = '文本'
+        except (OSError, ValueError, KeyError, ImportError) as exc:
             QMessageBox.warning(self, '无法读取', f'读取文件失败：\n{path}\n\n{exc}')
             return False
-        self.load_text(text, source=path)
-        self.status_label.setText(f'已打开：{path}')
+        self.load_text(text, source=path, warnings=warnings)
+        self.status_label.setText(f'已导入{kind_note}：{path.name}（可直接点击排版生成新 Word 文档）')
         return True
 
-    def load_text(self, text: str, source: Optional[Path]=None) -> None:
+    def load_text(self, text: str, source: Optional[Path]=None, warnings: Optional[List[str]]=None) -> None:
         self._debounce.stop()
         self._reset_preview()
         self.source_path = Path(source) if source else None
         self.output_manual = False
-        self._warnings = []
+        self._warnings = list(warnings or [])
         self.result_label.setVisible(False)
         self.open_doc_btn.setEnabled(False)
         self.open_dir_btn.setEnabled(False)
@@ -811,7 +820,7 @@ class MainWindow(QMainWindow):
 
     def dragEnterEvent(self, event) -> None:
         urls = event.mimeData().urls() if event.mimeData().hasUrls() else []
-        if any((url.isLocalFile() and Path(url.toLocalFile()).suffix.lower() in ('.txt', '.md') for url in urls)):
+        if any((url.isLocalFile() and Path(url.toLocalFile()).suffix.lower() in SUPPORTED_SUFFIXES for url in urls)):
             event.acceptProposedAction()
             return
         event.ignore()
