@@ -6,7 +6,7 @@ modules.available()      # 公文 → 汇报材料 → 标书
 modules.switch("bid")    # 切换模块
 '''
 
-__version__ = '0.6.3'
+__version__ = '0.6.4'
 from . import modules
 from .base import (FooterProfile, HeaderProfile, Module, PageProfile, Profile, TableProfile)
 from .fonts import FontResolver

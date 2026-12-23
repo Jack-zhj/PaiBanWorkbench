@@ -285,8 +285,9 @@ class MainWindow(QMainWindow):
         left_card = Card()
         self._cards.append(left_card)
         header_row = left_card.add_header('输入内容', '键值行 + 正文流，空行忽略')
-        self.open_btn = QPushButton('打开文本…')
+        self.open_btn = QPushButton('导入文件…')
         self.open_btn.setObjectName('SmallBtn')
+        self.open_btn.setToolTip('导入 .doc / .docx / .txt / .md 文件并重新排版')
         self.open_btn.clicked.connect(self.choose_text_file)
         self.sample_btn = QPushButton('载入示例')
         self.sample_btn.setObjectName('SmallBtn')
@@ -729,7 +730,7 @@ class MainWindow(QMainWindow):
 
     def choose_text_file(self) -> None:
         start_dir = self.source_path.parent if self.source_path else examples_dir()
-        path, _ = QFileDialog.getOpenFileName(self, '打开文档（支持 doc / docx / txt）', str(start_dir), FILE_FILTER)
+        path, _ = QFileDialog.getOpenFileName(self, '导入文件（支持 doc / docx / txt / md）', str(start_dir), FILE_FILTER)
         if path:
             self.open_text_file(Path(path))
 
@@ -883,7 +884,7 @@ class MainWindow(QMainWindow):
 
         text = self.editor.toPlainText()
         if not text.strip():
-            self.status_label.setText('请先在左侧输入内容，或点「载入示例」')
+            self.status_label.setText('请先在左侧输入内容，或点「导入文件」「载入示例」')
             return
         module = get_module(self.active_key)
         try:
