@@ -212,16 +212,27 @@ def set_page_numbering(section, *, fmt: Optional[str]=None, start: Optional[int]
 _TBLPR_AFTER_TBLW = ('w:jc', 'w:tblCellSpacing', 'w:tblInd', 'w:tblBorders', 'w:shd', 'w:tblLayout', 'w:tblCellMar', 'w:tblLook', 'w:tblCaption', 'w:tblDescription', 'w:tblPrChange')
 _TCPR_AFTER_SHD = ('w:noWrap', 'w:tcMar', 'w:textDirection', 'w:tcFitText', 'w:vAlign', 'w:hideMark', 'w:headers', 'w:cellIns', 'w:cellDel', 'w:cellMerge', 'w:tcPrChange')
 
-def set_table_width_pct(table, pct: int=5000) -> None:
-    '''表格宽度按版心百分比（5000 = 100%）。'''
-
+def _table_width_element(table):
     tbl_pr = table._tbl.tblPr
     tbl_w = tbl_pr.find(qn('w:tblW'))
     if tbl_w is None:
         tbl_w = OxmlElement('w:tblW')
         tbl_pr.insert_element_before(tbl_w, *_TBLPR_AFTER_TBLW)
+    return tbl_w
+
+def set_table_width_pct(table, pct: int=5000) -> None:
+    '''表格宽度按版心百分比（5000 = 100%）。'''
+
+    tbl_w = _table_width_element(table)
     tbl_w.set(qn('w:type'), 'pct')
     tbl_w.set(qn('w:w'), str(int(pct)))
+
+def set_table_width_dxa(table, twips) -> None:
+    '''表格宽度按绝对 twips（保留原 Word 表格宽度时用）。'''
+
+    tbl_w = _table_width_element(table)
+    tbl_w.set(qn('w:type'), 'dxa')
+    tbl_w.set(qn('w:w'), str(int(round(twips))))
 
 def set_table_columns(table, widths_twips) -> None:
     '''固定表格列宽：关闭自动调整（tblLayout=fixed），按 twips 逐个写 gridCol 与单元格 tcW。'''

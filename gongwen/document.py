@@ -7,13 +7,24 @@ gongwen/modules/ 下的三个平行模块里，各自实现。
 from __future__ import annotations
 from dataclasses import (asdict, dataclass, field)
 from typing import (List, Optional, Tuple)
+import re
+
+def table_hint_key(cells: 'List[str]') -> str:
+    '''规范化表格首行，作为「原表格列宽提示」的匹配键（importer 与 parser 共用）。
+
+    只压缩空白、不做大小写或全半角转换，避免歧义；与编辑器可见文本解耦，
+    用户改写了表头内容时自动回退到分隔行的短横线权重。
+    '''
+
+    return '|'.join(re.sub(r'\s+', ' ', str(cell or '')).strip() for cell in cells)
 
 @dataclass
 class Block:
     '''正文流中的一项。
 
     kind ∈ {chapter, h1, h2, h3, h4, body, page_break, toc, table, image}
-    - table：rows 为单元格文本矩阵，header_rows 为表头行数，text 为原始文本
+    - table：rows 为单元格文本矩阵，header_rows 为表头行数，text 为原始文本；
+      col_weights 为列宽权重，table_width_twips 非空时按绝对宽度排版（原表格列宽）
     - image：text 为图片路径，width_mm 为显示宽度（毫米）
     '''
 
@@ -25,6 +36,7 @@ class Block:
     caption: 'str' = ''
     col_aligns: 'List[str]' = field(default_factory=list)
     col_weights: 'List[float]' = field(default_factory=list)
+    table_width_twips: 'Optional[float]' = None
     def columns_widths(self, total: float) -> Optional[List[float]]:
         '''按权重把总宽度分配到各列；未声明或权重全相等时返回 None（各列等宽）。'''
 

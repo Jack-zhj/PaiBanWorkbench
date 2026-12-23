@@ -92,7 +92,7 @@ def module_help_html(module: Module) -> str:
         parts.append(_section(f'「{module.short_label}」专有键值行', _kv_table(module_rows)))
     aliases_text = '；'.join((f'{m.short_label} = {' / '.join(m.aliases[:5])}{'…' if len(m.aliases) > 5 else ''}' for m in available()))
     parts.append(f'<div style="margin-top: 6px; font-size: 12px; color: #7A8595;">「文体：」可写：{_esc(aliases_text)}</div>')
-    directive_rows = [('[分页] / [换页]', '下一段另起一页，不产生空白页'), ('[目录] / [自动目录]', '插入自动目录域（打开文档时更新）'), ('[图片：路径|宽度mm|图注]', '居中插图；宽度默认 120mm，可附题注'), ('| 单元格 | 单元格 |', '连续行组成表格；分隔行冒号控对齐，短横线数控列宽比例'), ('一、 / （一） / 1. / （1）', '正文自动分级，字体字号随本模块版式'), ('第X章 / 第X部分', '章级标题（标书每章另起一页）'), ('导入 .docx 的原标题样式', '标题 1~4 → 一级~四级；可在「导入 → 标题层级映射」切换策略')]
+    directive_rows = [('[分页] / [换页]', '下一段另起一页，不产生空白页'), ('[目录] / [自动目录]', '插入自动目录域（打开文档时更新）'), ('[图片：路径|宽度mm|图注]', '居中插图；宽度默认 120mm，可附题注'), ('| 单元格 | 单元格 |', '连续行组成表格；分隔行冒号控对齐，短横线数控列宽比例'), ('一、 / （一） / 1. / （1）', '正文自动分级，字体字号随本模块版式'), ('第X章 / 第X部分', '章级标题（标书每章另起一页）'), ('导入 .docx 的原标题样式', '标题 1~4 → 一级~四级；可在「导入 → 标题层级映射」切换策略'), ('导入 .docx 的原表格列宽', '读 tblGrid / tcW / tblW 与合并单元格；可在「导入 → 原表格列宽」切换比例 / 绝对宽度 / 忽略'), ('分隔行短横线数量', '手工指定列宽比例（如 |-----|---|）；优先于导入的原表格列宽')]
     parts.append(_section('正文指令与分级', _kv_table(directive_rows)))
     if module.syntax_notes:
         notes = ''.join((f'<div style="margin: 4px 0 4px 2px; font-size: 12px; color: #26313F;">• {_esc(note)}</div>' for note in module.syntax_notes))

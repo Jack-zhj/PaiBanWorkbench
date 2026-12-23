@@ -22,7 +22,7 @@ from .. import __version__
 from ..fonts import FontResolver
 from ..importer import (FILE_FILTER, SUPPORTED_SUFFIXES, load_document)
 from ..modules import (DEFAULT_MODULE, available, get_module, switch as switch_module_global)
-from ..parser import HINT_MODES, parse_text, validate
+from ..parser import HINT_MODES, TABLE_MODES, parse_text, validate
 from ..renderer import RenderResult, render
 from . import scaling, theme
 from .help import (analysis_html, empty_analysis_html, font_status_html, module_help_html, placeholder_for)
@@ -129,6 +129,8 @@ def reveal_in_folder(path) -> None:
 
 HINT_KEY = 'import/headingMode'
 HINT_MODE_LABELS = {'merge': '序数优先（推荐）', 'strict': '严格按原 Word 样式', 'off': '关闭样式映射'}
+TABLE_KEY = 'import/tableWidthMode'
+TABLE_MODE_LABELS = {'ratio': '按比例铺满版心（推荐）', 'exact': '保留原始绝对宽度', 'off': '忽略原表格列宽'}
 
 
 def hint_mode() -> str:
@@ -144,6 +146,23 @@ def hint_mode() -> str:
 def set_hint_mode(value: str) -> None:
     try:
         QSettings('GongwenStudio', 'PaiBanWorkbench').setValue(HINT_KEY, value if value in HINT_MODES else 'merge')
+    except Exception:
+        pass
+
+
+def table_width_mode() -> str:
+    '''读取持久化的「原表格列宽」策略，默认 ratio。'''
+
+    try:
+        value = str(QSettings('GongwenStudio', 'PaiBanWorkbench').value(TABLE_KEY, 'ratio'))
+    except Exception:
+        return 'ratio'
+    return value if value in TABLE_MODES else 'ratio'
+
+
+def set_table_width_mode(value: str) -> None:
+    try:
+        QSettings('GongwenStudio', 'PaiBanWorkbench').setValue(TABLE_KEY, value if value in TABLE_MODES else 'ratio')
     except Exception:
         pass
 
@@ -176,6 +195,9 @@ class MainWindow(QMainWindow):
         self._heading_hints = {}
         self._hint_mode = hint_mode()
         self._hint_actions = {}
+        self._table_hints = []
+        self._table_mode = table_width_mode()
+        self._table_actions = {}
         self.setWindowTitle(self.APP_TITLE)
         scaling.set_scale(scaling.preferred_scale())
         self.setAcceptDrops(True)
@@ -430,7 +452,7 @@ class MainWindow(QMainWindow):
         self.apply_scale(scaling.preferred_scale())
 
     def _setup_import_menu(self) -> None:
-        '''「导入 → 标题层级映射」：选择原 Word 标题样式与中文序数的优先关系，持久化。'''
+        '''「导入 → 标题层级映射 / 原表格列宽」：两项导入策略的选择，均持久化。'''
 
         import_menu = self.menuBar().addMenu('导入(&I)')
         heading_menu = import_menu.addMenu('标题层级映射')
@@ -444,6 +466,17 @@ class MainWindow(QMainWindow):
             self._hint_actions[mode] = action
         self._hint_group.triggered.connect(self._on_hint_action)
         self._sync_hint_menu()
+        column_menu = import_menu.addMenu('原表格列宽')
+        self._table_group = QActionGroup(self)
+        self._table_group.setExclusive(True)
+        for mode in TABLE_MODES:
+            action = column_menu.addAction(TABLE_MODE_LABELS[mode])
+            action.setCheckable(True)
+            action.setData(mode)
+            self._table_group.addAction(action)
+            self._table_actions[mode] = action
+        self._table_group.triggered.connect(self._on_table_action)
+        self._sync_table_menu()
 
     def _sync_hint_menu(self) -> None:
         mode = self._hint_mode if self._hint_mode in self._hint_actions else 'merge'
@@ -455,6 +488,36 @@ class MainWindow(QMainWindow):
         self._invalidate_preview()
         self.refresh_analysis()
         self.status_label.setText(f'标题层级映射已切换为「{HINT_MODE_LABELS[self._hint_mode]}」，请重新生成效果预览')
+
+    def _sync_table_menu(self) -> None:
+        mode = self._table_mode if self._table_mode in self._table_actions else 'ratio'
+        self._table_actions[mode].setChecked(True)
+
+    def _on_table_action(self, action) -> None:
+        self._table_mode = str(action.data())
+        set_table_width_mode(self._table_mode)
+        self._invalidate_preview()
+        self.refresh_analysis()
+        self.status_label.setText(f'原表格列宽已切换为「{TABLE_MODE_LABELS[self._table_mode]}」，请重新生成效果预览')
+
+    def _table_notes(self, text: str) -> List[str]:
+        '''返回当前列宽策略与命中表格数的说明（显示在「检查结果」）。'''
+
+        if not self._table_hints or self._table_mode == 'off':
+            return []
+        lines = {line.strip() for line in text.splitlines()}
+        hit = 0
+        for hint in self._table_hints:
+            key = getattr(hint, 'key', '')
+            if not key:
+                continue
+            cells = key.split('|')
+            row = '| ' + ' | '.join(cells) + ' |'
+            if row in lines:
+                hit += 1
+        if not hit:
+            return []
+        return [f'已按原 Word 表格列宽识别 {hit} 个表格（策略：{TABLE_MODE_LABELS[self._table_mode]}），可在「导入 → 原表格列宽」切换。']
 
     def _hint_notes(self, text: str) -> List[str]:
         '''返回当前映射策略与命中标题数的说明（显示在「检查结果」）。'''
@@ -652,10 +715,10 @@ class MainWindow(QMainWindow):
             self._set_detect_state('idle', '等待输入', False)
             return
         self.primary_btn.setEnabled(True)
-        doc = parse_text(text, genre=module.key, heading_hints=self._heading_hints, hint_mode=self._hint_mode)
+        doc = parse_text(text, genre=module.key, heading_hints=self._heading_hints, hint_mode=self._hint_mode, table_hints=self._table_hints, table_mode=self._table_mode)
         auto_module = get_module(parse_text(text).genre)
         tips = validate(doc)
-        notes = self._hint_notes(text)
+        notes = self._hint_notes(text) + self._table_notes(text)
         if auto_module.key != module.key:
             notes.append(f'已按所选模块「{module.short_label}」排版；工具自动识别为「{auto_module.short_label}」（文本内容或「文体：」声明与当前模块不同），可点下方提示或上方按钮切换。')
             self._set_detect_state('diff', f'内容更像「{auto_module.short_label}」· 点此切换', True)
@@ -680,34 +743,39 @@ class MainWindow(QMainWindow):
             if suffix in ('.doc', '.docx') or suffix not in ('.txt', '.md'):
                 import_dir = preview_cache_dir() / 'imported'
                 shutil.rmtree(import_dir, ignore_errors=True)
-                result = load_document(path, image_dir=import_dir, use_styles=(self._hint_mode != 'off'))
+                result = load_document(path, image_dir=import_dir, use_styles=(self._hint_mode != 'off'), keep_columns=(self._table_mode != 'off'))
                 text = result.text
                 warnings = list(result.warnings)
                 if result.image_count:
                     warnings.append(f'已从原文档提取 {result.image_count} 张图片，并以 [图片：路径] 指令保留在正文中。')
                 if result.heading_count and self._hint_mode != 'off':
                     warnings.append(f'已按原 Word 标题样式识别 {result.heading_count} 个标题（策略：{HINT_MODE_LABELS[self._hint_mode]}），可在「导入 → 标题层级映射」切换。')
+                if result.table_count and self._table_mode != 'off':
+                    warnings.append(f'已读取 {result.table_count} 个原表格的列宽（策略：{TABLE_MODE_LABELS[self._table_mode]}），可在「导入 → 原表格列宽」切换。')
                 kind_note = {'docx': 'Word (.docx)', 'doc': 'Word 97-2003 (.doc)', 'txt': '文本'}.get(result.kind, '文档')
                 hints = result.heading_hints
+                col_hints = result.table_hints
             else:
                 text = read_text_file(path)
                 warnings = []
                 kind_note = '文本'
                 hints = {}
+                col_hints = []
         except (OSError, ValueError, KeyError, ImportError) as exc:
             QMessageBox.warning(self, '无法读取', f'读取文件失败：\n{path}\n\n{exc}')
             return False
-        self.load_text(text, source=path, warnings=warnings, heading_hints=hints)
+        self.load_text(text, source=path, warnings=warnings, heading_hints=hints, table_hints=col_hints)
         self.status_label.setText(f'已导入{kind_note}：{path.name}（可直接点击排版生成新 Word 文档）')
         return True
 
-    def load_text(self, text: str, source: Optional[Path]=None, warnings: Optional[List[str]]=None, heading_hints: Optional[Dict[str, str]]=None) -> None:
+    def load_text(self, text: str, source: Optional[Path]=None, warnings: Optional[List[str]]=None, heading_hints: Optional[Dict[str, str]]=None, table_hints=None) -> None:
         self._debounce.stop()
         self._reset_preview()
         self.source_path = Path(source) if source else None
         self.output_manual = False
         self._warnings = list(warnings or [])
         self._heading_hints = dict(heading_hints or {})
+        self._table_hints = list(table_hints or [])
         self.result_label.setVisible(False)
         self.open_doc_btn.setEnabled(False)
         self.open_dir_btn.setEnabled(False)
@@ -755,6 +823,7 @@ class MainWindow(QMainWindow):
         self.output_manual = False
         self._warnings = []
         self._heading_hints = {}
+        self._table_hints = []
         self.result_label.setVisible(False)
         self.open_doc_btn.setEnabled(False)
         self.open_dir_btn.setEnabled(False)
@@ -818,7 +887,7 @@ class MainWindow(QMainWindow):
             return
         module = get_module(self.active_key)
         try:
-            doc = parse_text(text, genre=module.key, heading_hints=self._heading_hints, hint_mode=self._hint_mode)
+            doc = parse_text(text, genre=module.key, heading_hints=self._heading_hints, hint_mode=self._hint_mode, table_hints=self._table_hints, table_mode=self._table_mode)
         except Exception as exc:
             QMessageBox.critical(self, '预览失败', f'解析内容时出现错误：\n{exc}')
             self.status_label.setText(f'预览失败：{exc}')

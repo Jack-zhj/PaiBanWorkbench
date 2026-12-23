@@ -6,7 +6,8 @@
 - .txt/.md：按 BOM 与 UTF-8 → GB18030 → Big5 → UTF-16 顺序回退，解决中文乱码；
 - .docx：直接解析 OOXML（保持正文与表格顺序、修订/超链接文本、可选提取图片），
   并读取 styles.xml 的标题样式 / w:outlineLvl / basedOn 继承链，生成 heading_hints
-  供 parser 把原 Word 大纲级别映射到公文层级；
+  供 parser 把原 Word 大纲级别映射到公文层级；同时读 tblGrid/gridCol、tcW、tblW
+  与首行 gridSpan，生成 table_hints 保留原表格各列宽度（twips）；
 - .doc：纯标准库实现 CFB(OLE2) + FIB/CLX piece table 解析，支持 Word 97-2003
   的 UTF-16LE 与压缩单字节片断（中文 Windows 下按 GB18030 解码），无需安装 Office
   或第三方 COM 组件。
@@ -18,6 +19,8 @@ import struct
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+
+from .document import table_hint_key
 
 SUPPORTED_SUFFIXES = ('.docx', '.doc', '.txt', '.md')
 FILE_FILTER = '文档文件 (*.docx *.doc *.txt *.md);;Word 文档 (*.docx *.doc);;文本文件 (*.txt *.md);;所有文件 (*)'
@@ -32,12 +35,27 @@ def _w(tag: str) -> str:
 
 
 @dataclass
+class TableHint:
+    '''一个原表格的列宽信息（twips）。
+
+    key 为表格首行的规范化文本，用于与编辑器里的管道表格匹配；columns 为按首行
+    gridSpan 分组后的各逻辑列宽度，total 为原表格总宽度（tblW 或网格列合计）。
+    '''
+
+    key: str
+    columns: List[float] = field(default_factory=list)
+    total: float = 0.0
+
+
+@dataclass
 class ImportResult:
     '''一次导入的结果：text 为归一化后的纯文本，warnings 为不影响导入的提示。
 
     heading_hints 保存「原 Word 标题样式 → 公文层级」的映射（键为清洗后的行文本），
     交给 parser.parse_text(heading_hints=...) 使用；不污染编辑器里的可见文本，
     用户小改正文后提示仍能按文本命中，改写了标题文字则自动回退到序数判断。
+    table_hints 按出现顺序保存原表格列宽，交给 parser.parse_text(table_hints=...)；
+    同样不污染编辑器文本，用户手工调整分隔行短横线时以编辑器为准。
     '''
 
     text: str
@@ -46,6 +64,8 @@ class ImportResult:
     image_count: int = 0
     heading_hints: Dict[str, str] = field(default_factory=dict)
     heading_count: int = 0
+    table_hints: List[TableHint] = field(default_factory=list)
+    table_count: int = 0
 
 
 # --------------------------------------------------------------------------- #
@@ -171,6 +191,92 @@ def _docx_images(doc, elem, image_dir: Optional[Path], counter: List[int]) -> Li
     return saved
 
 
+# --- 原 Word 表格列宽 → 管道表格列宽提示 ----------------------------------- #
+
+def _docx_table_columns(child, text_width_twips: float=0.0) -> Tuple[List[float], float]:
+    '''读取 w:tbl 的列宽，返回 (各逻辑列宽度 twips, 表格总宽 twips)；无有效宽度返回 ([], 0)。
+
+    宽度来源：tblW(dxa / pct) 定总宽，tblGrid/gridCol@w:w 定各网格列；首行单元格的
+    gridSpan 把相邻网格列合并为一个逻辑列（与导出的管道行列数一致），tcW 可作为
+    缺 gridCol 时的回退。Word 中 tblGrid 与 tblW 偶有不一致，按 tblW 归一。
+    '''
+
+    def attr(el, name, default=None):
+        return el.get(_w(name)) if el is not None else default
+
+    def number(value, default=0.0):
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return default
+
+    tbl_pr = child.find(_w('tblPr'))
+    tbl_w = tbl_pr.find(_w('tblW')) if tbl_pr is not None else None
+    tbl_type = attr(tbl_w, 'type', 'auto')
+    tbl_value = number(attr(tbl_w, 'w'))
+    grid_el = child.find(_w('tblGrid'))
+    grid = [number(attr(g, 'w')) for g in grid_el.findall(_w('gridCol'))] if grid_el is not None else []
+    total = 0.0
+    if tbl_type == 'dxa' and tbl_value > 0:
+        total = tbl_value
+    elif tbl_type == 'pct' and tbl_value > 0:
+        total = text_width_twips * tbl_value / 5000.0
+    if total <= 0:
+        total = sum(grid)
+    first_tr = child.find(_w('tr'))
+    groups: List[Tuple[int, float]] = []
+    if first_tr is not None:
+        for tc in first_tr.findall(_w('tc')):
+            tc_pr = tc.find(_w('tcPr'))
+            span_el = tc_pr.find(_w('gridSpan')) if tc_pr is not None else None
+            span = max(1, int(number(attr(span_el, 'val'), 1)))
+            tc_w = tc_pr.find(_w('tcW')) if tc_pr is not None else None
+            value = number(attr(tc_w, 'w'))
+            width = 0.0
+            if attr(tc_w, 'type') == 'dxa' and value > 0:
+                width = value
+            elif attr(tc_w, 'type') == 'pct' and value > 0:
+                width = total * value / 5000.0
+            groups.append((span, width))
+    if not groups:
+        groups = [(1, w) for w in grid]
+    columns: List[float] = []
+    offset = 0
+    for span, cell_width in groups:
+        segment = [w for w in grid[offset:offset + span] if w > 0]
+        offset += span
+        columns.append(sum(segment) if segment else cell_width)
+    if not columns:
+        return [], 0.0
+    known = sum(columns)
+    missing = [index for index, width in enumerate(columns) if width <= 0]
+    if missing:
+        rest = max(total - known, 0.0)
+        fill = rest / len(missing) if rest > 0 else known / max(1, len(columns) - len(missing))
+        if fill > 0:
+            for index in missing:
+                columns[index] = fill
+    columns = [max(width, 0.0) for width in columns]
+    if sum(columns) <= 0:
+        return [], 0.0
+    if total > 0:
+        scale = total / sum(columns)
+        if 0.2 < scale < 5.0:
+            columns = [width * scale for width in columns]
+    return columns, sum(columns)
+
+
+def _docx_text_width_twips(doc) -> float:
+    '''返回文档首页版心宽度（twips），用于把 tblW 的 pct 换算成绝对值。'''
+
+    try:
+        section = doc.sections[0]
+        emu = int(section.page_width) - int(section.left_margin) - int(section.right_margin)
+        return max(emu / 635.0, 0.0)
+    except Exception:
+        return 0.0
+
+
 # --- 原 Word 标题样式 → 公文层级 ------------------------------------------- #
 # 公文标准层次序数：一、 → （一） → 1. → （1）。Word 的「标题 1~4」依次映射到
 # h1~h4；更深的标题 5~9 封顶为 h4（渲染引擎只提供 chapter/h1..h4 五级样式）。
@@ -291,7 +397,20 @@ def outline_kind(level: int) -> str:
     return OUTLINE_TO_KIND[min(max(level, 0), len(OUTLINE_TO_KIND) - 1)]
 
 
-def load_docx(path: Path, image_dir: Optional[Path]=None, use_styles: bool=True) -> ImportResult:
+def _fit_columns(columns: List[float], ncols: int) -> List[float]:
+    '''把原表格的网格列宽对齐到导出的管道表格列数（合并单元格/不规则行）。'''
+
+    if ncols <= 0 or not columns:
+        return []
+    if len(columns) == ncols:
+        return columns
+    if len(columns) > ncols:
+        return columns[:ncols - 1] + [sum(columns[ncols - 1:])]
+    average = sum(columns) / len(columns)
+    return list(columns) + [average] * (ncols - len(columns))
+
+
+def load_docx(path: Path, image_dir: Optional[Path]=None, use_styles: bool=True, keep_columns: bool=True) -> ImportResult:
     from docx import Document
     from docx.oxml.ns import qn
     from docx.table import Table
@@ -303,10 +422,13 @@ def load_docx(path: Path, image_dir: Optional[Path]=None, use_styles: bool=True)
     image_count = 0
     heading_hints: Dict[str, str] = {}
     heading_count = 0
+    table_hints: List[TableHint] = []
+    table_count = 0
     try:
         style_levels, title_styles = _docx_style_levels(doc)
     except Exception:
         style_levels, title_styles = {}, set()
+    text_width_twips = _docx_text_width_twips(doc) if keep_columns else 0.0
     body = doc.element.body
     for child in body:
         if child.tag == qn('w:p'):
@@ -352,6 +474,12 @@ def load_docx(path: Path, image_dir: Optional[Path]=None, use_styles: bool=True)
                     lines.append('| ' + ' | '.join(row) + ' |')
                     if index == 0:
                         lines.append('|' + '|'.join(['---'] * ncols) + '|')
+                if keep_columns:
+                    columns, total = _docx_table_columns(child, text_width_twips)
+                    columns = _fit_columns(columns, ncols)
+                    if columns:
+                        table_hints.append(TableHint(key=table_hint_key(rows[0]), columns=columns, total=total))
+                        table_count += 1
             images = _docx_images(doc, child, image_dir, counter)
             image_count += len(images)
             for image in images:
@@ -359,7 +487,7 @@ def load_docx(path: Path, image_dir: Optional[Path]=None, use_styles: bool=True)
     text = clean_text('\n'.join(lines))
     if not text:
         warnings.append('文档中未提取到可见文字（可能为扫描图片或纯图形文档）。')
-    return ImportResult(text=text, kind='docx', warnings=warnings, image_count=image_count, heading_hints=heading_hints, heading_count=heading_count)
+    return ImportResult(text=text, kind='docx', warnings=warnings, image_count=image_count, heading_hints=heading_hints, heading_count=heading_count, table_hints=table_hints, table_count=table_count)
 
 
 # --------------------------------------------------------------------------- #
@@ -628,7 +756,7 @@ def load_doc(path: Path) -> ImportResult:
     warnings: List[str] = []
     if not text:
         warnings.append('未从 .doc 中提取到正文（可能为纯图片或加密文档）。')
-    warnings.append('.doc 为二进制旧格式，不含可读的标题样式表，层级仍按正文序数（一、/（一）/1.）判断。')
+    warnings.append('.doc 为二进制旧格式，不含可读的标题样式表，层级仍按正文序数（一、/（一）/1.）判断；表格列宽按等宽处理，如需保留列宽请另存为 .docx 后导入。')
     return ImportResult(text=text, kind='doc', warnings=warnings)
 
 
@@ -636,15 +764,16 @@ def load_doc(path: Path) -> ImportResult:
 # 统一入口
 # --------------------------------------------------------------------------- #
 
-def load_document(path, image_dir: Optional[Path]=None, use_styles: bool=True) -> ImportResult:
+def load_document(path, image_dir: Optional[Path]=None, use_styles: bool=True, keep_columns: bool=True) -> ImportResult:
     '''按扩展名导入文档；image_dir 用于存放从 .docx 提取的图片，
-    use_styles 控制是否读取原 Word 标题样式生成层级提示。'''
+    use_styles 控制是否读取原 Word 标题样式生成层级提示，
+    keep_columns 控制是否读取原表格列宽生成列宽提示。'''
 
     path = Path(path)
     suffix = path.suffix.lower()
     data = path.read_bytes()
     if suffix == '.docx' or data.startswith(b'PK\x03\x04'):
-        return load_docx(path, image_dir=image_dir, use_styles=use_styles)
+        return load_docx(path, image_dir=image_dir, use_styles=use_styles, keep_columns=keep_columns)
     if suffix == '.doc' or data.startswith(_CFB_SIG):
         if data.startswith(_CFB_SIG):
             return load_doc(path)

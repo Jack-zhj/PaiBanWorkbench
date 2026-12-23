@@ -3,7 +3,7 @@
 
 用法（仓库根目录）：
     python -m PyInstaller --noconfirm --clean packaging/build_exe.spec
-产物：dist/排版工作台_v0.6.2_免安装版.exe
+产物：dist/排版工作台_v0.6.3_免安装版.exe
 '''
 import os
 import sys
@@ -12,7 +12,7 @@ from PyInstaller.config import CONF
 from PyInstaller.utils.hooks import collect_data_files
 
 ROOT = Path(SPECPATH).parent
-VERSION = '0.6.2'
+VERSION = '0.6.3'
 
 # 隔离环境中其它 vendor Python 的 Qt 冲突：强制 PyInstaller 子进程优先使用当前解释器的 site-packages
 LOCAL_SITE = os.path.join(sys.prefix, 'Lib', 'site-packages')

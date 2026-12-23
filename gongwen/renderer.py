@@ -336,9 +336,15 @@ class Renderer:
         table = self.document.add_table(rows=len(rows), cols=ncols)
         table.style = 'Table Grid'
         table.alignment = WD_TABLE_ALIGNMENT.CENTER
-        ooxml.set_table_width_pct(table, 5000)
         text_width_twips = self.profile.page.text_width_mm * 1440 / 25.4
         widths = block.columns_widths(text_width_twips)
+        if block.table_width_twips and widths:
+            # 保留原表格绝对宽度；超出版心时等比缩小，避免溢出页面
+            exact_total = min(max(float(block.table_width_twips), 0.0), text_width_twips)
+            widths = block.columns_widths(exact_total)
+            ooxml.set_table_width_dxa(table, exact_total)
+        else:
+            ooxml.set_table_width_pct(table, 5000)
         if widths:
             ooxml.set_table_columns(table, [int(round(w)) for w in widths[:ncols]])
         for r_index, row in enumerate(rows):

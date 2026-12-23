@@ -32,6 +32,13 @@
   off           ：完全忽略样式，退回纯序数判断。
 hint 值为 'title' 时，该行作为文档标题候选（不生成标题块）。编辑器文本无需任何标记。
 
+导入 Word 时还可传入 table_hints（按出现顺序的「原表格首行 → 各列宽度 twips」，由 importer
+读 tblGrid/tcW/tblW 生成），用 table_mode 控制如何保留原表格列宽：
+  ratio（默认）：按原列宽比例铺满当前文体版心；
+  exact        ：保留原表格绝对宽度（twips，超出版心时等比缩小）；
+  off          ：忽略原列宽，回到各列等宽。
+提示不污染编辑器文本；用户手工调整分隔行短横线数量时以编辑器为准。
+
 文体判定顺序：命令行 --type > 显式「文体：」> 各模块声明的键标记（按 detect_order：
 公文 > 汇报材料 > 标书）> 标题关键词（标书 > 汇报材料）> 默认公文。
 '''
@@ -39,7 +46,7 @@ hint 值为 'title' 时，该行作为文档标题候选（不生成标题块）
 from __future__ import annotations
 import re
 from typing import (Dict, List, Optional, Set, Tuple)
-from .document import Block, GongwenDoc
+from .document import Block, GongwenDoc, table_hint_key
 from .modules import (DEFAULT_MODULE, MODULES, get_module)
 GENRE_ALIASES: 'Dict[str, str]' = {}
 for _module in MODULES.values():
@@ -106,6 +113,7 @@ def _looks_like_recipient(line: str) -> bool:
     return not line.endswith(_RECIPIENT_TAIL_BLACKLIST)
 
 HINT_MODES = ('merge', 'strict', 'off')
+TABLE_MODES = ('ratio', 'exact', 'off')
 LEVEL_ORDER = {'chapter': 0, 'h1': 1, 'h2': 2, 'h3': 3, 'h4': 4, 'body': 5}
 
 
@@ -212,6 +220,50 @@ def parse_table(raw_rows: List[str]) -> Tuple[List[List[str]], int, List[str], L
         col_weights = col_weights[:ncols]
     return rows, header_rows, col_aligns[:ncols], col_weights
 
+def table_columns_for(cells: List[str], ncols: int, hints, cursor: int, mode: str, edited: bool) -> Tuple[Optional[List[float]], Optional[float], int]:
+    '''把「原表格列宽」提示应用到第 cursor 个管道表格。
+
+    返回 (列宽权重, 绝对总宽 twips, 下一个 cursor)。hints 为 importer.TableHint
+    列表（按出现顺序）；首行文本匹配才生效，改写表头即回退默认，用户手工调整过
+    分隔行短横线数量时以编辑器为准。cursor 无论是否命中都前进，避免后续表格错位。
+    '''
+
+    next_cursor = cursor + 1
+    if not hints or cursor >= len(hints) or mode == 'off' or edited:
+        return None, None, next_cursor
+    key = table_hint_key(cells)
+    hint = hints[cursor]
+    if getattr(hint, 'key', '') != key:
+        for index in range(cursor + 1, len(hints)):
+            if getattr(hints[index], 'key', '') == key:
+                hint = hints[index]
+                next_cursor = index + 1
+                break
+        else:
+            return None, None, next_cursor
+    columns: List[float] = []
+    for value in getattr(hint, 'columns', []) or []:
+        try:
+            columns.append(max(float(value), 0.0))
+        except (TypeError, ValueError):
+            continue
+    if not columns or ncols <= 0:
+        return None, None, next_cursor
+    if len(columns) > ncols:
+        columns = columns[:ncols - 1] + [sum(columns[ncols - 1:])]
+    elif len(columns) < ncols:
+        average = sum(columns) / len(columns)
+        columns += [average] * (ncols - len(columns))
+    if sum(columns) <= 0 or max(columns) - min(columns) < 1e-9:
+        return None, None, next_cursor
+    width = None
+    if mode == 'exact':
+        try:
+            width = float(getattr(hint, 'total', 0.0) or 0.0) or sum(columns)
+        except (TypeError, ValueError):
+            width = sum(columns)
+    return columns, width, next_cursor
+
 def _parse_image_directive(value: str) -> Tuple[str, Optional[float], str]:
     '''解析「图片：」之后的原文：路径 | 宽度(mm) | 图注（宽度与图注顺序可互换）。'''
 
@@ -228,16 +280,20 @@ def _parse_image_directive(value: str) -> Tuple[str, Optional[float], str]:
             caption_parts.append(part)
     return path, width_mm, ' '.join(caption_parts)
 
-def parse_text(text: str, genre: Optional[str]=None, heading_hints: Optional[Dict[str, str]]=None, hint_mode: str='merge') -> GongwenDoc:
+def parse_text(text: str, genre: Optional[str]=None, heading_hints: Optional[Dict[str, str]]=None, hint_mode: str='merge', table_hints=None, table_mode: str='ratio') -> GongwenDoc:
     '''把纯文本解析为 GongwenDoc。
 
     genre 为强制文体（命令行 --type 传入）；为 None 时按「文体：」键或启发式判定。
-    heading_hints / hint_mode 用于导入 Word 时按原标题样式映射公文层级（见模块说明）。
+    heading_hints / hint_mode 用于导入 Word 时按原标题样式映射公文层级；
+    table_hints / table_mode 用于保留原表格列宽（见模块说明）。
     不抛异常，无法识别的行一律按正文处理。
     '''
 
     hints = heading_hints or {}
     mode = hint_mode if hint_mode in HINT_MODES else 'merge'
+    col_mode = table_mode if table_mode in TABLE_MODES else 'ratio'
+    col_hints = table_hints or []
+    table_cursor = 0
     doc = GongwenDoc()
     metas = []
     flow = []
@@ -351,7 +407,11 @@ def parse_text(text: str, genre: Optional[str]=None, heading_hints: Optional[Dic
                 index += 1
             rows, header_rows, col_aligns, col_weights = parse_table(raw_rows)
             if rows:
-                doc.blocks.append(Block(kind='table', text='\n'.join(raw_rows), rows=rows, header_rows=header_rows, col_aligns=col_aligns, col_weights=col_weights))
+                edited = bool(col_weights) and max(col_weights) - min(col_weights) > 1e-09
+                widths, width_twips, table_cursor = table_columns_for(rows[0], max((len(row) for row in rows), default=0), col_hints, table_cursor, col_mode, edited)
+                if widths:
+                    col_weights = widths
+                doc.blocks.append(Block(kind='table', text='\n'.join(raw_rows), rows=rows, header_rows=header_rows, col_aligns=col_aligns, col_weights=col_weights, table_width_twips=width_twips))
             continue
         if not doc.note and RE_NOTE.match(value):
             doc.note = value
